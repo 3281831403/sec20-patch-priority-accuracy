@@ -1,9 +1,16 @@
 """Patch priority model (current build).
 
-The snapshot keeps one row per training finding: three scanner counters and the
-high-priority verdict that finding carried.  A query copies the verdict of the
-closest remembered finding.  Retrieval only looks at the first few hundred rows,
-which is enough for the lab export because that export is tiny.
+The snapshot keeps a bounded, class-stratified representative set of training
+findings: three scanner counters and the high-priority verdict each finding
+carried.  A query takes a majority vote among the few closest remembered
+findings (k-NN over all retained rows, not just the head of the list), so
+urgent findings can no longer be buried behind a front-loaded backlog of
+historical low-risk items.
+
+Representatives are picked by deterministic, order-independent quantile
+sampling within each class and capped at ``_MAX_ROWS`` rows.  The snapshot
+therefore stays the same size no matter how long the weekly backlog grows,
+and rebuilding from a reversed export yields an identical payload.
 """
 
 from __future__ import annotations
@@ -12,8 +19,43 @@ import struct
 
 _MAGIC = b"PP0"
 _FEATURES = 3
-_RECORD = "<3HH"
-_WINDOW = 450
+_RECORD = "<HHHB"
+_MAX_ROWS = 640
+_NEIGHBORS = 5
+
+
+def _pick(group, k):
+    """Return ``k`` evenly spaced rows from a sorted group (quantile sample)."""
+    n = len(group)
+    if n <= k:
+        return list(group)
+    if k == 1:
+        return [group[n // 2]]
+    step = n / k
+    return [group[min(n - 1, int(i * step))] for i in range(k)]
+
+
+def _select(rows):
+    """Deterministic, order-independent capped representative set."""
+    rows = sorted(rows)
+    if len(rows) <= _MAX_ROWS:
+        return rows
+    positives = [row for row in rows if row[3] == 1]
+    negatives = [row for row in rows if row[3] == 0]
+    n_pos = len(positives)
+    n_neg = len(negatives)
+    if n_pos == 0 or n_neg == 0:
+        return _pick(rows, _MAX_ROWS)
+
+    # Split the budget in proportion to class size while guaranteeing that
+    # each present class keeps at least one representative.
+    k_pos = round(_MAX_ROWS * n_pos / (n_pos + n_neg))
+    k_pos = max(1, min(k_pos, n_pos, _MAX_ROWS - 1))
+    k_neg = _MAX_ROWS - k_pos
+    if k_neg > n_neg:  # hand the unused share back to the other class
+        k_pos = min(n_pos, k_pos + k_neg - n_neg)
+        k_neg = n_neg
+    return sorted(set(_pick(positives, k_pos) + _pick(negatives, k_neg)))
 
 
 def fit(samples):
@@ -23,28 +65,36 @@ def fit(samples):
     for item in samples:
         values = [int(v) for v in item["features"][:_FEATURES]]
         rows.append((values[0], values[1], values[2], 1 if int(item["label"]) else 0))
-    return {"rows": rows}
+    return {"rows": _select(rows)}
 
 
-def _decide(row, probe):
-    return row[3]
+def _vote(rows, probe):
+    k = min(_NEIGHBORS, len(rows))
+    nearest = sorted(
+        (sum(abs(probe[j] - row[j]) for j in range(_FEATURES)), row[3])
+        for row in rows
+    )[:k]
+    tally = {}
+    for distance, label in nearest:
+        tally.setdefault(label, []).append(distance)
+    # Majority vote; ties break toward the class with the closer nearest
+    # neighbour, then toward the lower label so the decision is deterministic.
+    best_label = None
+    best_key = None
+    for label, distances in tally.items():
+        key = (-len(distances), min(distances), label)
+        if best_key is None or key < best_key:
+            best_key = key
+            best_label = label
+    return best_label
 
 
 def score(model, queries):
-    rows = model["rows"][:_WINDOW]
+    rows = model["rows"]
     out = []
     for query in queries:
         probe = [int(v) for v in query["features"][:_FEATURES]]
-        best = None
-        best_row = rows[0]
-        for row in rows:
-            distance = 0
-            for j in range(_FEATURES):
-                distance += abs(probe[j] - row[j])
-            if best is None or distance < best:
-                best = distance
-                best_row = row
-        out.append(_decide(best_row, probe))
+        out.append(_vote(rows, probe))
     return out
 
 
